@@ -18,12 +18,40 @@ from stanza.models.common.constant import lcode2lang, lang2lcode
 
 from huggingface_hub import HfApi
 
+EXTRA_TEXT = {
+    "de": """
+##External data
+
+The German lemmatizer's dictionary includes entries derived from German Wiktionary (https://de.wiktionary.org/), by the Wiktionary contributors. Those entries are licensed under the Creative Commons Attribution-ShareAlike 4.0 license (https://creativecommons.org/licenses/by-sa/4.0/). A description of the modifications is at https://stanfordnlp.github.io/stanza/combined_models.html#german-wiktionary
+
+The converted entries are at https://github.com/stanfordnlp/handparsed-treebank/tree/master/german-lemmas-wiki
+    """,
+    "en": """
+## External data
+
+The English lemmatizer's dictionary includes entries derived from the
+SPECIALIST Lexicon (SPECIALIST NLP Tools, release 2026),
+a United States Government product of the National Library of Medicine.
+Those entries are subject to the SPECIALIST NLP Tools Terms and
+Conditions, reproduced with a description of the modifications at
+https://stanfordnlp.github.io/stanza/combined_models.html#specialist-lexicon
+
+https://lhncbc.nlm.nih.gov/LSG/Projects/lexicon/current/web/release/2026.html
+""",
+    "sl": """
+## External data
+
+The Slovenian lemmatizer's dictionary includes entries derived from the Morphological Lexicon of Slovene Sloleks 3.1 (Čibej, Gantar, Dobrovoljc, Krek, Holozan, Erjavec, Romih, Arhar Holdt, Krsnik, and Robnik-Šikonja, 2026, Slovenian language resource repository CLARIN.SI, http://hdl.handle.net/11356/2080). Those entries are licensed under the Creative Commons Attribution-ShareAlike 4.0 license (https://creativecommons.org/licenses/by-sa/4.0/). A description of the modifications is at https://stanfordnlp.github.io/stanza/combined_models.html#sloleks
+    """,
+    }
+
 def get_model_card(lang):
     now = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     full_lang = lcode2lang.get(lang, None)
     short_lang = lang2lcode.get(lang, lang)
     short_lang = short_lang.split("-")[0]
     lang_text = f"{full_lang} ({lang})" if full_lang else lang
+    extra_text = EXTRA_TEXT.get(lang, "")
     model_card = """---
 tags:
 - stanza
@@ -36,10 +64,12 @@ license: apache-2.0
 Stanza is a collection of accurate and efficient tools for the linguistic analysis of many human languages. Starting from raw text to syntactic analysis and entity recognition, Stanza brings state-of-the-art NLP models to languages of your choosing.
 Find more about it in [our website](https://stanfordnlp.github.io/stanza) and our [GitHub repository](https://github.com/stanfordnlp/stanza).
 
+{extra_text}
+
 This card and repo were automatically prepared with `hugging_stanza.py` in the `stanfordnlp/huggingface-models` repo
 
 Last updated {now}
-""".format(short_lang=short_lang, lang_text=lang_text, now=now)
+""".format(short_lang=short_lang, lang_text=lang_text, now=now, extra_text=extra_text)
     return model_card
 
 def parse_args():
