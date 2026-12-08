@@ -1,20 +1,45 @@
 """
-This script allows for pushing of the corenlp models to N different huggingface repos.
+This script pushes the stanza models to one huggingface repo per language, and tags each upload with its model version.
 
 Generously provided by Omar Sanseviero
 
 huggingface-cli login
-python hugging_stanza.py --input_dir <models_path>  --version <version>
+python hugging_stanza.py [--version <version>] [--input_dir <models_path>] [lang ...]
+
+The models come from the output directory of
+stanza.resources.prepare_resources: input_dir/version if that exists,
+otherwise input_dir.  Each language's resources.json entry there has a
+model_version, such as 1.16.0 at the release or 1.16.0.2 after two
+updates, and the upload is tagged v<model_version>.
+
+A language needs uploading when its model_version is not the one in
+the published resources.json, the one users currently download.  With
+no languages given, all of those are uploaded.  A published version's
+tag is never moved, since users download from it.  A version which
+isn't published yet, such as a release being prepared, can be uploaded
+again, which moves its tag to the new upload.
+
+Before anything is uploaded, every model file and default.zip is
+checked against its md5 in resources.json, so a damaged file stops the
+upload instead of reaching users as an md5 error.  Only the files
+listed in resources.json are uploaded, and any other .pt file in the
+repo is deleted, so each tag has exactly that version's models.
+
+Once the uploads are done, publish resources.json by copying it to
+stanza-resources as resources_<version>.json
 """
 
 import argparse
 import datetime
+import hashlib
+import json
 import os
-import shutil
+import sys
 from pathlib import Path
 
-from stanza.resources.common import list_available_languages
+from stanza import __resources_version__
 from stanza.models.common.constant import lcode2lang, lang2lcode
+from stanza.resources.prepare_resources import PROCESSORS, default_published_resources, load_published_resources, versions_to_tag
 
 from huggingface_hub import HfApi
 
@@ -45,8 +70,10 @@ The Slovenian lemmatizer's dictionary includes entries derived from the Morpholo
     """,
     }
 
-def get_model_card(lang):
-    now = datetime.datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+MD5_CHUNK_SIZE = 16 * 1024 * 1024
+
+def get_model_card(lang, model_version):
+    now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
     full_lang = lcode2lang.get(lang, None)
     short_lang = lang2lcode.get(lang, lang)
     short_lang = short_lang.split("-")[0]
@@ -66,23 +93,91 @@ Find more about it in [our website](https://stanfordnlp.github.io/stanza) and ou
 
 {extra_text}
 
+Model version {model_version}, tagged v{model_version} in this repo
+
 This card and repo were automatically prepared with `hugging_stanza.py` in the `stanfordnlp/huggingface-models` repo
 
-Last updated {now}
-""".format(short_lang=short_lang, lang_text=lang_text, now=now, extra_text=extra_text)
+Last updated {now} UTC
+""".format(short_lang=short_lang, lang_text=lang_text, now=now, extra_text=extra_text, model_version=model_version)
     return model_card
 
 def parse_args():
     parser = argparse.ArgumentParser(formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     parser.add_argument('--input_dir', type=str, default="/u/nlp/software/stanza/models/", help='Directory for loading the stanza models.  Will first try input_dir + version, if that exists')
-    parser.add_argument('--version', type=str, default="1.16.0", help='Version of stanza models to upload')
-    parser.add_argument('lang', nargs='*', help='List of languages.  Will default to all languages')
+    parser.add_argument('--version', type=str, default=__resources_version__, help='Version of stanza models to upload.  Defaults to the resources version of the installed stanza')
+    parser.add_argument('--published_resources', type=str, default=None, help='The resources.json users currently download: a path, a URL, or "none" before the first release.  Defaults to the stanza-resources main branch')
+    parser.add_argument('--dry_run', action='store_true', default=False, help='Check everything and say what would be uploaded and tagged, without changing anything on huggingface')
+    parser.add_argument('lang', nargs='*', help='List of languages.  Defaults to every language whose model version is not published yet')
     args = parser.parse_args()
-    if len(args.lang) == 0:
-        # TODO: use version to get the available languages
-        # TODO: skip languages where the version and the data didn't change
-        args.lang = list_available_languages()
+    if args.published_resources is None:
+        args.published_resources = default_published_resources(args.version)
     return args
+
+def get_md5(path):
+    md5 = hashlib.md5()
+    with open(path, 'rb') as fin:
+        while True:
+            chunk = fin.read(MD5_CHUNK_SIZE)
+            if not chunk:
+                break
+            md5.update(chunk)
+    return md5.hexdigest()
+
+def is_model_version_of(model_version, version):
+    """
+    Whether model_version is version itself or version.N for some N > 0
+    """
+    if model_version == version:
+        return True
+    update = model_version[len(version)+1:]
+    return model_version.startswith(version + ".") and update.isdigit() and int(update) > 0
+
+def language_files(lang_resources):
+    """
+    (path in the repo, md5) for each file of a language in resources.json
+    """
+    files = []
+    for processor in PROCESSORS:
+        for package, entry in lang_resources.get(processor, {}).items():
+            files.append((f"models/{processor}/{package}.pt", entry['md5']))
+    if lang_resources.get('default_md5') is not None:
+        files.append(("models/default.zip", lang_resources['default_md5']))
+    return files
+
+def check_language(input_dir, lang, lang_resources, version, errors):
+    """
+    Check that every file of the language is present and matches its md5
+
+    Returns the paths to upload, or None if there is a problem, which is added to errors
+    """
+    model_version = lang_resources.get('model_version')
+    if model_version is None:
+        errors.append(f"{lang}: no model_version in resources.json.  Rebuild it with the current stanza.resources.prepare_resources")
+        return None
+    if not is_model_version_of(model_version, version):
+        errors.append(f"{lang}: model_version {model_version} is not a version of {version}")
+        return None
+
+    src = Path(input_dir) / lang
+    paths = []
+    ok = True
+    for path, md5 in language_files(lang_resources):
+        filename = src / path
+        if not filename.exists():
+            errors.append(f"{lang}: {filename} is missing")
+            ok = False
+            continue
+        file_md5 = get_md5(filename)
+        if file_md5 != md5:
+            errors.append(f"{lang}: {filename} has md5 {file_md5}, but resources.json says {md5}")
+            ok = False
+            continue
+        paths.append(path)
+
+    unexpected = sorted(str(path.relative_to(src)) for path in src.glob("models/**/*.pt") if str(path.relative_to(src)) not in paths)
+    if ok and unexpected:
+        print(f"{lang}: not uploading {len(unexpected)} .pt file(s) which are not in resources.json: {' '.join(unexpected)}")
+    return paths if ok else None
 
 def push_to_hub():
     args = parse_args()
@@ -91,47 +186,81 @@ def push_to_hub():
         input_dir = input_dir + args.version
         print("Found directory in %s - using that instead of %s" % (input_dir, args.input_dir))
 
-    new_tag_name = "v" + args.version
+    with open(os.path.join(input_dir, "resources.json")) as fin:
+        resources = json.load(fin)
+
+    # Planning: everything is checked before anything is uploaded
+    errors = []
+    published = load_published_resources(args.published_resources, errors)
+    unpublished = dict(versions_to_tag(resources, published))
+    if args.lang:
+        langs = args.lang
+        for lang in langs:
+            if lang not in resources or not isinstance(resources[lang], dict) or 'alias' in resources[lang]:
+                errors.append(f"{lang}: not a language in {input_dir}/resources.json")
+            elif lang not in unpublished:
+                errors.append(f"{lang}: v{resources[lang].get('model_version')} is already published, so its tag can't be moved.  Rebuild with prepare_resources to get a new version")
+    else:
+        langs = sorted(unpublished)
+
+    uploads = {}
+    for lang in langs:
+        if lang in resources and lang in unpublished:
+            paths = check_language(input_dir, lang, resources[lang], args.version, errors)
+            if paths is not None:
+                uploads[lang] = paths
+
+    if errors:
+        print()
+        print("Found %d problem(s).  Nothing has been uploaded." % len(errors))
+        for error in errors:
+            print("  " + error)
+        sys.exit(1)
+
+    if not uploads:
+        print("Every model version in %s is already published.  Nothing to upload" % input_dir)
+        return
+
+    print()
+    print("Uploading %d language(s):" % len(uploads))
+    for lang, paths in uploads.items():
+        print(f"  {lang} v{resources[lang]['model_version']}  ({len(paths)} file(s))")
+    if args.dry_run:
+        print("Dry run: nothing uploaded")
+        return
 
     api = HfApi()
+    for lang, paths in uploads.items():
+        model_version = resources[lang]['model_version']
+        tag_name = "v" + model_version
+        print(f"Processing {lang}")
+        repo_id = "stanfordnlp/stanza-" + lang
+        repo_url = api.create_repo(repo_id=repo_id, exist_ok=True)
 
-    print("Processing languages: {}".format(args.lang))
-    for model in args.lang:
-        print(f"Processing {model}")
-        # Create the repository
-        repo_name = "stanza-" + model
-        repo_id = "stanfordnlp/" + repo_name
-        repo_url = api.create_repo(
-            repo_id=repo_id,
-            exist_ok=True
-        )
+        src = Path(input_dir) / lang
+        (src / "README.md").write_text(get_model_card(lang, model_version))
 
-        # Find src folder
-        src = Path(input_dir) / model
-        if not src.exists():
-            if not input_dir:
-                raise FileNotFoundError(f"Could not find models under {src}.  Perhaps you forgot to set --input_dir?")
-            else:
-                raise FileNotFoundError(f"Could not find models under {src}")
+        # only the files in resources.json are uploaded, and delete_patterns
+        # removes any other .pt file, so the commit has exactly this version's models
+        commit = api.upload_folder(repo_id=repo_id, folder_path=src,
+                                   commit_message=f"Add models {tag_name}",
+                                   allow_patterns=["README.md"] + paths,
+                                   delete_patterns="*.pt")
 
-        # Update model card in it
-        (src / "README.md").write_text(get_model_card(model))
-
-        # Upload model + model card
-        # setting delete_patterns will clean up old model files as we go
-        api.upload_folder(repo_id=repo_id, folder_path=src, commit_message=f"Add model {args.version}", delete_patterns="*.pt")
-
-        # Check and delete tag if already exist
+        # an existing tag here is for a version which isn't published yet,
+        # such as an earlier upload while preparing a release, so it can move
         refs = api.list_repo_refs(repo_id=repo_id)
-        for tag in refs.tags:
-            if tag.name == new_tag_name:
-                api.delete_tag(repo_id=repo_id, tag=new_tag_name)
-                break
+        if any(tag.name == tag_name for tag in refs.tags):
+            print(f"Moving the unpublished tag {tag_name} to the new upload")
+            api.delete_tag(repo_id=repo_id, tag=tag_name)
 
-        # Tag model version
-        api.create_tag(repo_id=repo_id, tag=new_tag_name, tag_message=f"Adding new version of models {new_tag_name}")
-        print(f"Added a tag for the new models: {new_tag_name}")
+        api.create_tag(repo_id=repo_id, tag=tag_name, revision=commit.oid, tag_message=f"Stanza models {tag_name}")
+        print(f"Tagged commit {commit.oid} as {tag_name}")
         print(f"View your model in:\n  {repo_url}\n\n")
+
+    print("All uploads are tagged.  Now publish resources.json by copying")
+    print(f"  {os.path.join(input_dir, 'resources.json')}")
+    print(f"to stanza-resources as resources_{args.version}.json")
 
 if __name__ == '__main__':
     push_to_hub()
