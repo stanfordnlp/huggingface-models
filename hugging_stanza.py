@@ -21,7 +21,11 @@ again, which moves its tag to the new upload.
 
 Before anything is uploaded, every model file and default.zip is
 checked against its md5 in resources.json, so a damaged file stops the
-upload instead of reaching users as an md5 error.  Only the files
+upload instead of reaching users as an md5 error.  A file which
+prepare_resources recorded in its cache, and whose size and mtime are
+unchanged since, uses the md5 recorded there.  --rehash reads every
+file instead, which for a whole release can take as long as copying
+the models did.  Only the files
 listed in resources.json are uploaded, and any other .pt file in the
 repo is deleted, so each tag has exactly that version's models.
 
@@ -39,7 +43,7 @@ from pathlib import Path
 
 from stanza import __resources_version__
 from stanza.models.common.constant import lcode2lang, lang2lcode
-from stanza.resources.prepare_resources import PROCESSORS, default_published_resources, load_published_resources, versions_to_tag
+from stanza.resources.prepare_resources import PROCESSORS, OutputCache, default_published_resources, load_published_resources, stat_signature, versions_to_tag
 
 from huggingface_hub import HfApi
 
@@ -107,6 +111,7 @@ def parse_args():
     parser.add_argument('--version', type=str, default=__resources_version__, help='Version of stanza models to upload.  Defaults to the resources version of the installed stanza')
     parser.add_argument('--published_resources', type=str, default=None, help='The resources.json users currently download: a path, a URL, or "none" before the first release.  Defaults to the stanza-resources main branch')
     parser.add_argument('--dry_run', action='store_true', default=False, help='Check everything and say what would be uploaded and tagged, without changing anything on huggingface')
+    parser.add_argument('--rehash', action='store_true', default=False, help='Compute the md5 of every file, even ones prepare_resources recorded in its cache and which are unchanged since')
     parser.add_argument('lang', nargs='*', help='List of languages.  Defaults to every language whose model version is not published yet')
     args = parser.parse_args()
     if args.published_resources is None:
@@ -144,9 +149,25 @@ def language_files(lang_resources):
         files.append(("models/default.zip", lang_resources['default_md5']))
     return files
 
-def check_language(input_dir, lang, lang_resources, version, errors):
+def file_md5(filename, input_dir, cache):
+    """
+    The md5 of a file, and whether it was computed or taken from the cache
+
+    prepare_resources records the md5, size and mtime of each file it
+    writes in its cache.  If the file still has that size and mtime,
+    the recorded md5 is used instead of reading the whole file again.
+    """
+    if cache is not None:
+        entry = cache.get(os.path.relpath(filename, input_dir))
+        if entry and entry.get('md5') and entry.get('dst_stat') == stat_signature(filename):
+            return entry['md5'], False
+    return get_md5(filename), True
+
+def check_language(input_dir, lang, lang_resources, version, errors, cache=None):
     """
     Check that every file of the language is present and matches its md5
+
+    cache is the entries of the prepare_resources cache, or None to compute every md5
 
     Returns the paths to upload, or None if there is a problem, which is added to errors
     """
@@ -161,18 +182,24 @@ def check_language(input_dir, lang, lang_resources, version, errors):
     src = Path(input_dir) / lang
     paths = []
     ok = True
-    for path, md5 in language_files(lang_resources):
+    num_hashed = 0
+    files = language_files(lang_resources)
+    print(f"Checking {lang}: {len(files)} file(s)", flush=True)
+    for path, md5 in files:
         filename = src / path
         if not filename.exists():
             errors.append(f"{lang}: {filename} is missing")
             ok = False
             continue
-        file_md5 = get_md5(filename)
-        if file_md5 != md5:
-            errors.append(f"{lang}: {filename} has md5 {file_md5}, but resources.json says {md5}")
+        actual_md5, hashed = file_md5(filename, input_dir, cache)
+        num_hashed += hashed
+        if actual_md5 != md5:
+            errors.append(f"{lang}: {filename} has md5 {actual_md5}, but resources.json says {md5}")
             ok = False
             continue
         paths.append(path)
+    if num_hashed > 0:
+        print(f"  computed the md5 of {num_hashed} file(s) not in the prepare_resources cache or changed since", flush=True)
 
     unexpected = sorted(str(path.relative_to(src)) for path in src.glob("models/**/*.pt") if str(path.relative_to(src)) not in paths)
     if ok and unexpected:
@@ -203,10 +230,16 @@ def push_to_hub():
     else:
         langs = sorted(unpublished)
 
+    cache = None
+    if not args.rehash:
+        cache = OutputCache(input_dir).entries
+        if not cache:
+            print("No prepare_resources cache in %s, so the md5 of every file will be computed.  This can take a while" % input_dir)
+
     uploads = {}
     for lang in langs:
         if lang in resources and lang in unpublished:
-            paths = check_language(input_dir, lang, resources[lang], args.version, errors)
+            paths = check_language(input_dir, lang, resources[lang], args.version, errors, cache)
             if paths is not None:
                 uploads[lang] = paths
 
