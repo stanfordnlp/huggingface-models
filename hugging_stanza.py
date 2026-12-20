@@ -31,6 +31,15 @@ repo is deleted, so each tag has exactly that version's models.
 
 Once the uploads are done, publish resources.json by copying it to
 stanza-resources as resources_<version>.json
+
+--delete_revision_tags deletes the tags of updates to the release,
+such as v1.16.0.1 and v1.16.0.2 for 1.16.0, on each language's repo,
+which is useful when rebuilding every model before a release.  The
+release tag itself, v1.16.0, is never deleted, and neither is any tag
+which the resources.json being uploaded or the published resources.json
+still uses, as a model_version or in revisions.  To delete the tags
+left over from a rebuild before the release, use it together with
+--published_resources none, and --dry_run first to see what it would delete.
 """
 
 import argparse
@@ -46,6 +55,7 @@ from stanza.models.common.constant import lcode2lang, lang2lcode
 from stanza.resources.prepare_resources import PROCESSORS, OutputCache, default_published_resources, load_published_resources, stat_signature, versions_to_tag
 
 from huggingface_hub import HfApi
+from huggingface_hub.utils import RepositoryNotFoundError
 
 EXTRA_TEXT = {
     "de": """
@@ -112,7 +122,8 @@ def parse_args():
     parser.add_argument('--published_resources', type=str, default=None, help='The resources.json users currently download: a path, a URL, or "none" before the first release.  Defaults to the stanza-resources main branch')
     parser.add_argument('--dry_run', action='store_true', default=False, help='Check everything and say what would be uploaded and tagged, without changing anything on huggingface')
     parser.add_argument('--rehash', action='store_true', default=False, help='Compute the md5 of every file, even ones prepare_resources recorded in its cache and which are unchanged since')
-    parser.add_argument('lang', nargs='*', help='List of languages.  Defaults to every language whose model version is not published yet')
+    parser.add_argument('--delete_revision_tags', action='store_true', default=False, help='After uploading, delete the tags of updates to the release, such as v1.16.0.1, on each language\'s repo.  Tags which the local or the published resources.json still uses are kept')
+    parser.add_argument('lang', nargs='*', help='List of languages.  Defaults to every language whose model version is not published yet.  With --delete_revision_tags, a published language named here only has its tags cleaned up')
     args = parser.parse_args()
     if args.published_resources is None:
         args.published_resources = default_published_resources(args.version)
@@ -206,6 +217,56 @@ def check_language(input_dir, lang, lang_resources, version, errors, cache=None)
         print(f"{lang}: not uploading {len(unexpected)} .pt file(s) which are not in resources.json: {' '.join(unexpected)}")
     return paths if ok else None
 
+def used_model_versions(resources, lang):
+    """
+    The model versions of a language which a resources.json still downloads from
+
+    That is its model_version, its alternate_model_version, and each version in its revisions
+    """
+    lang_resources = resources.get(lang) if resources else None
+    if not isinstance(lang_resources, dict) or 'alias' in lang_resources:
+        return set()
+    versions = set(lang_resources.get('revisions', {}))
+    for key in ('model_version', 'alternate_model_version'):
+        if key in lang_resources:
+            versions.add(lang_resources[key])
+    return versions
+
+def is_revision_tag(tag_name, version):
+    """
+    Whether a tag is for an update to the release, such as v1.16.0.2 for version 1.16.0, but not v1.16.0 itself
+    """
+    return tag_name.startswith("v") and tag_name[1:] != version and is_model_version_of(tag_name[1:], version)
+
+def delete_revision_tags(api, langs, resources, published, version, dry_run):
+    """
+    Delete the revision tags of each language's repo which neither resources nor published still uses
+    """
+    print()
+    print("Looking for revision tags of %s to delete in %d language(s)" % (version, len(langs)))
+    num_deleted = 0
+    for lang in langs:
+        repo_id = "stanfordnlp/stanza-" + lang
+        try:
+            refs = api.list_repo_refs(repo_id=repo_id)
+        except RepositoryNotFoundError:
+            print(f"  {lang}: no repo {repo_id}")
+            continue
+        used = used_model_versions(resources, lang) | used_model_versions(published, lang)
+        revision_tags = sorted(tag.name for tag in refs.tags if is_revision_tag(tag.name, version))
+        stale = [tag for tag in revision_tags if tag[1:] not in used]
+        kept = [tag for tag in revision_tags if tag[1:] in used]
+        if kept:
+            print(f"  {lang}: keeping {' '.join(kept)}, which resources.json still uses")
+        if not stale:
+            continue
+        print(f"  {lang}: {'would delete' if dry_run else 'deleting'} {' '.join(stale)}")
+        for tag in stale:
+            if not dry_run:
+                api.delete_tag(repo_id=repo_id, tag=tag)
+            num_deleted += 1
+    print("%s %d revision tag(s)" % ("Would delete" if dry_run else "Deleted", num_deleted))
+
 def push_to_hub():
     args = parse_args()
     input_dir = args.input_dir
@@ -225,7 +286,7 @@ def push_to_hub():
         for lang in langs:
             if lang not in resources or not isinstance(resources[lang], dict) or 'alias' in resources[lang]:
                 errors.append(f"{lang}: not a language in {input_dir}/resources.json")
-            elif lang not in unpublished:
+            elif lang not in unpublished and not args.delete_revision_tags:
                 errors.append(f"{lang}: v{resources[lang].get('model_version')} is already published, so its tag can't be moved.  Rebuild with prepare_resources to get a new version")
     else:
         langs = sorted(unpublished)
@@ -250,16 +311,27 @@ def push_to_hub():
             print("  " + error)
         sys.exit(1)
 
-    if not uploads:
-        print("Every model version in %s is already published.  Nothing to upload" % input_dir)
-        return
+    # tags are deleted for the languages named, or else for every language in resources.json
+    if args.lang:
+        delete_langs = args.lang
+    else:
+        delete_langs = sorted(lang for lang, lang_resources in resources.items()
+                              if isinstance(lang_resources, dict) and 'alias' not in lang_resources)
 
-    print()
-    print("Uploading %d language(s):" % len(uploads))
-    for lang, paths in uploads.items():
-        print(f"  {lang} v{resources[lang]['model_version']}  ({len(paths)} file(s))")
+    if uploads:
+        print()
+        print("Uploading %d language(s):" % len(uploads))
+        for lang, paths in uploads.items():
+            print(f"  {lang} v{resources[lang]['model_version']}  ({len(paths)} file(s))")
+    else:
+        print("Every model version in %s is already published.  Nothing to upload" % input_dir)
     if args.dry_run:
-        print("Dry run: nothing uploaded")
+        if uploads:
+            print("Dry run: nothing uploaded")
+        if args.delete_revision_tags:
+            delete_revision_tags(HfApi(), delete_langs, resources, published, args.version, dry_run=True)
+        return
+    if not uploads and not args.delete_revision_tags:
         return
 
     api = HfApi()
@@ -291,9 +363,15 @@ def push_to_hub():
         print(f"Tagged commit {commit.oid} as {tag_name}")
         print(f"View your model in:\n  {repo_url}\n\n")
 
-    print("All uploads are tagged.  Now publish resources.json by copying")
-    print(f"  {os.path.join(input_dir, 'resources.json')}")
-    print(f"to stanza-resources as resources_{args.version}.json")
+    # after the uploads, so that the new tags exist before the old ones go
+    if args.delete_revision_tags:
+        delete_revision_tags(api, delete_langs, resources, published, args.version, dry_run=False)
+
+    if uploads:
+        print()
+        print("All uploads are tagged.  Now publish resources.json by copying")
+        print(f"  {os.path.join(input_dir, 'resources.json')}")
+        print(f"to stanza-resources as resources_{args.version}.json")
 
 if __name__ == '__main__':
     push_to_hub()
